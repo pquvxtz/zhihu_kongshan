@@ -7,9 +7,11 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 
+from .chat_utils import normalize_chat_text
 from .scoring import ScoreResult
 from .zhihu_client import build_open_client
 from ..settings import (
@@ -18,6 +20,8 @@ from ..settings import (
     CRISIS_HELP_MSG,
     PERCENT_THRESHOLD,
 )
+
+logger = logging.getLogger(__name__)
 
 # 高风险表达关键词（命中即跳出评分，展示求助渠道）
 CRISIS_PATTERNS = (
@@ -56,7 +60,9 @@ def analyze(result: ScoreResult) -> AnalysisResult:
     prompt = _build_prompt(result, highlights)
     try:
         response = build_open_client().chat(prompt, model=CHAT_MODEL, retry=False)
-        content = (response.get("content") or "").strip()
+        if not isinstance(response, dict):
+            raise TypeError(f"chat response type={type(response).__name__}")
+        content = normalize_chat_text(response.get("content")).strip()
         if not content:
             raise ValueError("chat 返回空内容")
 
@@ -69,6 +75,7 @@ def analyze(result: ScoreResult) -> AnalysisResult:
 
         return AnalysisResult(summary=content, special=special, dimension_highlights=highlights)
     except Exception:
+        logger.exception("analysis chat failed")
         # 降级：本地维度描述 + 重试入口提示
         summary = _local_summary(result, highlights)
         return AnalysisResult(
@@ -91,7 +98,7 @@ def _build_prompt(result: ScoreResult, highlights: tuple[str, ...]) -> str:
 def _local_summary(result: ScoreResult, highlights: tuple[str, ...]) -> str:
     dims = "、".join(highlights) if highlights else "各维度"
     return (
-        f"你的最近状态在{dims}方面相对明显，压力百分比为 {result.percent}%。"
+        f"你的最近状态在{dims}方面相对明显。"
         "建议关注睡眠、休息与任务节奏，必要时做一次更完整的评估。"
         "（AI 分析暂不可用，以上为本地描述）"
     )

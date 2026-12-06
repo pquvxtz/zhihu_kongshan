@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -42,9 +43,23 @@ RAW_PY_DIR = _RAW_PY
 CONFIG_PATH = _RAW_PY / "config.yaml"
 
 
+_cfg_lock = threading.Lock()
+_cfg_cache: tuple[float | None, Config] | None = None
+
+
 def load_cfg() -> Config:
-    """加载配置（凭据仅在后端）。"""
-    return load_config(str(CONFIG_PATH))
+    """加载配置（凭据仅在后端）；按文件 mtime 缓存，避免重复 YAML 解析。"""
+    global _cfg_cache
+    try:
+        mtime = CONFIG_PATH.stat().st_mtime
+    except OSError:
+        mtime = None
+    with _cfg_lock:
+        if _cfg_cache and _cfg_cache[0] == mtime:
+            return _cfg_cache[1]
+        cfg = load_config(str(CONFIG_PATH))
+        _cfg_cache = (mtime, cfg)
+        return cfg
 
 
 def build_open_client(cfg: Config | None = None, **kwargs):
@@ -61,7 +76,7 @@ def site_cookie(cfg: Config | None = None) -> str:
 
 def build_oauth_client(cfg: Config | None = None, redirect_uri: str = "", **kwargs):
     """构造 OAuth 客户端；配置未传时从 raw_py/config.yaml 加载。"""
-    cfg = cfg or load_config(str(CONFIG_PATH))
+    cfg = cfg or load_cfg()
     client = ZhihuOAuthClient.from_config(cfg, **kwargs)
     if redirect_uri:
         client.redirect_uri = redirect_uri

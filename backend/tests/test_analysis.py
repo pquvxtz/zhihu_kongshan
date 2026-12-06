@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_ROOT) not in sys.path:
@@ -26,6 +27,14 @@ class FakeChatClient:
 class BrokenChatClient:
     def chat(self, prompt, **kwargs):
         raise RuntimeError("network down")
+
+
+class ListChatClient:
+    def __init__(self, content):
+        self.content = content
+
+    def chat(self, prompt, **kwargs):
+        return {"content": self.content}
 
 
 class AnalysisTests(unittest.TestCase):
@@ -74,6 +83,19 @@ class AnalysisTests(unittest.TestCase):
         analysis_mod.build_open_client = lambda: FakeChatClient("")
         r = analysis_mod.analyze(self._result())
         self.assertTrue(r.degraded)
+
+    def test_list_content_is_normalized(self):
+        analysis_mod.build_open_client = lambda: ListChatClient(["状态描述"])
+        r = analysis_mod.analyze(self._result("D"))
+        self.assertFalse(r.degraded)
+        self.assertEqual(r.summary, "状态描述")
+
+    def test_chat_failure_logs_exception(self):
+        analysis_mod.build_open_client = lambda: BrokenChatClient()
+        with patch.object(analysis_mod.logger, "exception") as log_exc:
+            r = analysis_mod.analyze(self._result())
+        self.assertTrue(r.degraded)
+        self.assertTrue(log_exc.called)
 
 
 if __name__ == "__main__":

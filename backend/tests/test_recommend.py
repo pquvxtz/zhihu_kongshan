@@ -76,6 +76,10 @@ class TopicTests(unittest.TestCase):
 
 class RecommenderTests(unittest.TestCase):
     def setUp(self):
+        rec_mod.answer_cache.clear()
+        topics_mod._topic_cache.clear()
+        rec_mod.discovery_bucket.tokens = rec_mod.discovery_bucket.capacity
+        rec_mod.discovery_bucket.updated = rec_mod.time.monotonic()
         self.topics = TopicInference(topics=("职场",), source="creation")
         sleep_patcher = patch.object(rec_mod.time, "sleep")
         sleep_patcher.start()
@@ -113,7 +117,7 @@ class RecommenderTests(unittest.TestCase):
         prompt = client.last_prompt
         self.assertIn('"编号": 5', prompt)
         self.assertIn('"编号": 1', prompt)
-        self.assertIn("1:A/B/C", prompt)
+        self.assertIn("1:C；2:C；3:C；4:C；5:C", prompt)
 
     def test_ai_failure_falls_back_to_first(self):
         class NoChat(FakeClient):
@@ -129,12 +133,64 @@ class RecommenderTests(unittest.TestCase):
         self.assertEqual(r.items[0].answer["summary"], "负面回答")
 
     def test_batch_parse_failure_falls_back(self):
+        counts = {i: RECOMMEND_ANSWER_COUNT for i in range(RECOMMEND_QUESTION_COUNT)}
+        variants = [
+            "1：A\n2) B\n3、C\n4. A\n5 - B",
+            '第1题：A\n问题2：B\n3：C\n4：A\n5：B',
+            '{"1":"B", "2":"C", "3":"A", "4":"B", "5":"C"}',
+            "A B C A B",
+        ]
+        for text in variants:
+            self.assertEqual(len(rec_mod._parse_batch_choices(text, counts)), RECOMMEND_QUESTION_COUNT)
+
         client = FakeClient(chat_content="无法解析")
         r = rec_mod.recommend(self.topics, special=True, client=client)
         self.assertEqual(len(r.items), RECOMMEND_QUESTION_COUNT)
         self.assertTrue(r.degraded)
         self.assertFalse(r.items[0].ai_selected)
         self.assertEqual(r.items[0].answer["summary"], "负面回答")
+        self.assertIn("AI 输出格式无法解析", r.message)
+
+        class ReasoningOnly(FakeClient):
+            def chat(self, prompt, **kwargs):
+                self.calls.append("chat")
+                return {"content": "", "reasoning": "1:C\n2:C\n3:C\n4:C\n5:C"}
+
+        r2 = rec_mod.recommend(self.topics, special=True, client=ReasoningOnly())
+        self.assertTrue(r2.items[0].ai_selected)
+        self.assertEqual(r2.items[0].answer["summary"], "正能量回答")
+
+    def test_batch_chat_exception_message_and_log(self):
+        class ChatError(FakeClient):
+            def chat(self, prompt, **kwargs):
+                self.calls.append("chat")
+                raise RuntimeError("transport down")
+
+        with patch.object(rec_mod.logger, "exception") as log_exc:
+            r = rec_mod.recommend(self.topics, special=True, client=ChatError())
+        self.assertEqual(r.message, "AI 服务暂不可用，已取第 1 条")
+        self.assertNotIn("AI 输出格式无法解析", r.message)
+        self.assertTrue(log_exc.called)
+
+    def test_batch_accepts_list_content(self):
+        class ListContent(FakeClient):
+            def chat(self, prompt, **kwargs):
+                self.calls.append("chat")
+                return {"content": ["1:C", "2:C", "3:C", "4:C", "5:C"]}
+
+        r = rec_mod.recommend(self.topics, special=True, client=ListContent())
+        self.assertTrue(r.items[0].ai_selected)
+        self.assertFalse(r.degraded)
+
+    def test_batch_accepts_reasoning_content(self):
+        class ReasoningContent(FakeClient):
+            def chat(self, prompt, **kwargs):
+                self.calls.append("chat")
+                return {"content": "", "reasoning_content": "1:C\n2:C\n3:C\n4:C\n5:C"}
+
+        r = rec_mod.recommend(self.topics, special=True, client=ReasoningContent())
+        self.assertTrue(r.items[0].ai_selected)
+        self.assertFalse(r.degraded)
 
     def test_recommend_failure_degrades(self):
         r = rec_mod.recommend(self.topics, client=BrokenClient())
@@ -156,19 +212,32 @@ class RecommenderTests(unittest.TestCase):
         r = rec_mod.recommend(self.topics, client=FakeClient())
         self.assertLessEqual(r.calls_used, rec_mod.MAX_CALLS_PER_REQUEST)
 
+    def test_answer_cache_hit(self):
+        client = FakeClient()
+        first = rec_mod.recommend(self.topics, client=client)
+        self.assertEqual(client.calls.count("answers"), RECOMMEND_QUESTION_COUNT)
+        self.assertEqual(first.calls_used, 1 + RECOMMEND_QUESTION_COUNT)
+
+        second = rec_mod.recommend(self.topics, client=client)
+        self.assertEqual(client.calls.count("answers"), RECOMMEND_QUESTION_COUNT)
+        self.assertEqual(second.calls_used, 1)
+
     def test_answer_count_and_topic_fallback(self):
         class Spy(FakeClient):
             def question_answers(self, *args, **kwargs):
                 self.limit = kwargs.get("limit")
                 return super().question_answers(*args, **kwargs)
 
-        # 模拟无创作标签：话题兜底已消耗 1 次
-        topics = TopicInference(topics=("职场",), source="recommended", calls_used=1)
+        # 模拟无创作标签：话题兜底已消耗 1 次，并把结果传给主推荐复用
         client = Spy()
+        topics = TopicInference(
+            topics=("职场",), source="recommended", calls_used=1,
+            recommended_rows=tuple(client.rec_rows),
+        )
         r = rec_mod.recommend(topics, client=client)
         self.assertEqual(client.limit, RECOMMEND_ANSWER_COUNT)
         self.assertEqual(len(r.items), RECOMMEND_QUESTION_COUNT)
-        self.assertEqual(r.calls_used, 7)  # 1 话题兜底 + 1 问题推荐 + 5 回答；与可调上限解耦
+        self.assertEqual(r.calls_used, 6)  # v8：1 话题兜底（复用问题）+ 5 回答；与可调上限解耦
         self.assertEqual(len(r.items[0].answer["candidates"]), RECOMMEND_ANSWER_COUNT)
         self.assertNotIn("chat", client.calls)
 

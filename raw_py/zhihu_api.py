@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import random
 import re
 import time
 import urllib.error
@@ -302,18 +303,19 @@ class ZhihuOpenClient:
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 if not retry or attempt > self.max_retries:
                     raise TransportError(f"请求失败：{path} —— {exc}") from exc
-                time.sleep(self.retry_backoff * attempt)
+                time.sleep(self.retry_backoff * attempt + random.uniform(0, 0.5))
                 continue
 
             try:
                 return self._unwrap(status, body, path)
             except (RateLimited, ServerError, TransportError) as exc:
-                if not retry:
+                # v8：频率/并发/额度限制一律不重试，避免放大 30001
+                if not retry or isinstance(exc, RateLimited):
                     raise
                 retryable = status in RETRYABLE_HTTP or isinstance(exc, ServerError)
                 if not retryable or attempt > self.max_retries:
                     raise
-                time.sleep(self.retry_backoff * attempt)
+                time.sleep(self.retry_backoff * attempt + random.uniform(0, 0.5))
 
     def _unwrap(self, status: int, body: bytes, path: str) -> dict:
         try:
@@ -607,7 +609,7 @@ class ZhihuOpenClient:
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 if not retry or attempt > self.max_retries:
                     raise TransportError(f"直答请求失败：{exc}") from exc
-                time.sleep(self.retry_backoff * attempt)
+                time.sleep(self.retry_backoff * attempt + random.uniform(0, 0.5))
                 continue
 
             payload = self._loads_json(raw)
@@ -619,7 +621,7 @@ class ZhihuOpenClient:
                 if status in (401, 403) or code in ("invalid_api_key", "unauthorized"):
                     raise AuthError(f"[{code or status}] {msg}\n请检查 Access Secret。")
                 if status >= 500 and retry and attempt <= self.max_retries:
-                    time.sleep(self.retry_backoff * attempt)
+                    time.sleep(self.retry_backoff * attempt + random.uniform(0, 0.5))
                     continue
                 raise TransportError(f"[{code or status}] 直答失败：{msg}")
             if status >= 400:
@@ -642,7 +644,7 @@ class ZhihuOpenClient:
         message = (choices[0] or {}).get("message") or {}
         return {
             "content": message.get("content") or "",
-            "reasoning": message.get("reasoning_content") or "",
+            "reasoning": message.get("reasoning_content") or message.get("reasoning") or "",
             "model": payload.get("model") or model,
             "finish_reason": (choices[0] or {}).get("finish_reason") or "",
         }

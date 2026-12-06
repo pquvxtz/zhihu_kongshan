@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import random
+import threading
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -15,6 +16,9 @@ FALLBACK = (
     "今天比昨天好一点，就已经很了不起了。",
 )
 
+_lines_cache: dict[Path, tuple[float | None, list[str]]] = {}
+_lines_lock = threading.Lock()
+
 
 def load_encouragements(count: int = 2, *, path: Path | None = None) -> list[str]:
     """读取鼓励语文件，随机返回 count 句。
@@ -24,10 +28,20 @@ def load_encouragements(count: int = 2, *, path: Path | None = None) -> list[str
     """
     source = path or _ENCOURAGE_FILE
     try:
-        lines = [line.strip() for line in source.read_text(encoding="utf-8").splitlines()]
-        lines = [line for line in lines if line]
-    except (OSError, UnicodeDecodeError):
-        lines = []
+        mtime = source.stat().st_mtime
+    except OSError:
+        mtime = None
+    with _lines_lock:
+        cached = _lines_cache.get(source)
+        if cached and cached[0] == mtime:
+            lines = cached[1]
+        else:
+            try:
+                lines = [line.strip() for line in source.read_text(encoding="utf-8").splitlines()]
+                lines = [line for line in lines if line]
+            except (OSError, UnicodeDecodeError):
+                lines = []
+            _lines_cache[source] = (mtime, lines)
 
     if len(lines) >= count:
         return random.sample(lines, count)

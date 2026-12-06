@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { apiGet } from './apiClient.js'
+import { PROJECT_NAME, BRAND_SUBTITLE } from './brand.js'
 import LoginPage from './pages/LoginPage.jsx'
 import HomePage from './pages/HomePage.jsx'
 import ResultPage from './pages/ResultPage.jsx'
@@ -90,7 +91,7 @@ export default function App() {
       )}
       {themed && loggedIn && (
         <header className="app-header">
-          <div className="brand">看山 × 空山<small>KAN SHAN × KONG SHAN</small></div>
+          <div className="brand">{PROJECT_NAME}<small>{BRAND_SUBTITLE}</small></div>
           <div className="header-actions">
             <span className="header-status">已登录</span>
             <button type="button" className="home" onClick={() => navigate('home')}>首页</button>

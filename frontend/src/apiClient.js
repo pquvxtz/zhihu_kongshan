@@ -13,11 +13,16 @@ export async function apiPost(path, body) {
 }
 
 async function request(path, options) {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 60000)
   let res
   try {
-    res = await fetch(path, { credentials: 'include', ...options })
+    res = await fetch(path, { credentials: 'include', ...options, signal: controller.signal })
   } catch (err) {
+    if (err?.name === 'AbortError') throw new Error('请求超时，请稍后重试')
     throw new Error('网络异常，请稍后重试')
+  } finally {
+    clearTimeout(timeout)
   }
 
   let payload = null

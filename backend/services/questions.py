@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 # 选项体系（低敏感度问题.md §选项体系）
 OPTION_SETS: dict[str, tuple[str, ...]] = {
@@ -73,6 +74,7 @@ QUESTION_BANK: tuple[Question, ...] = tuple(
 )
 
 
+@lru_cache(maxsize=8)
 def select_text_questions(count: int = 6) -> tuple[Question, ...]:
     """按 8 维度尽量均匀抽 count 题：每轮从尚未覆盖的维度各取 1 题。
 

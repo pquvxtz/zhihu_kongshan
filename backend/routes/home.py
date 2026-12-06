@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from flask import Blueprint, current_app, jsonify
 
+from backend.services.cache import TTLCache
 from backend.services.questions import select_text_questions, to_dict
 from backend.services.zhihu_client import build_open_client
 from backend.settings import (
     DEGRADED_MSG,
+    HOT_LIST_CACHE_TTL,
     HOT_LIST_COUNT,
     IMAGE_OPTIONS,
     IMAGE_QUESTIONS,
@@ -16,6 +18,7 @@ from backend.settings import (
 )
 
 bp = Blueprint("home", __name__, url_prefix="/api")
+hot_cache = TTLCache()
 
 
 def _image_questions() -> list[dict]:
@@ -52,8 +55,8 @@ def _build_items(hot: list[dict], questions: list[dict]) -> list[dict]:
 
 def build_home_payload(hot: list[dict], *, degraded: bool = False) -> dict:
     settings = get_settings()
-    questions = [to_dict(q) for q in select_text_questions(TEXT_QUESTION_COUNT)]
-    questions.extend(_image_questions())
+    questions = _image_questions()
+    questions.extend(to_dict(q) for q in select_text_questions(TEXT_QUESTION_COUNT))
 
     # 热榜不足时以占位填满，保持首页条数稳定
     padded = list(hot)
@@ -82,7 +85,12 @@ def build_home_payload(hot: list[dict], *, degraded: bool = False) -> dict:
 def home():
     degraded = False
     try:
-        hot = build_open_client().hot_list(limit=HOT_LIST_COUNT)
+        hot, hit = hot_cache.get_or_load(
+            "hot_list",
+            lambda: build_open_client().hot_list(limit=HOT_LIST_COUNT),
+            ttl=HOT_LIST_CACHE_TTL,
+        )
+        current_app.logger.info("hot_list cache hit=%s", hit)
     except Exception as exc:  # 接口失败/超时：返回占位数据，不阻塞答题
         hot = []
         degraded = True

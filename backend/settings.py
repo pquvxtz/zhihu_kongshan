@@ -60,6 +60,17 @@ ANSWER_FETCH_DELAY = 1.0            # 连续获取问题回答时的间隔（秒
 RECOMMEND_QUERY_TOPIC = "压力管理"   # 兜底话题（创作标签与推荐标签均不可用时）
 PROFILE_FALLBACK_ENABLED = False    # 画像推荐为后期计划（C-09）
 
+# ---- v8 性能与限流 ----
+HOT_LIST_CACHE_TTL = 60             # 公共热榜缓存（秒）
+ANSWER_CACHE_TTL = 300              # 公共回答摘要缓存（秒）
+TOPIC_FETCH_LIMIT = 8               # 创作话题抓取条数上限（v8 从 20 降低）
+TOPIC_FETCH_DELAY = 0.5             # 创作话题站内抓取间隔（秒）
+DISCOVERY_RATE = 3.0                # 问题发现令牌桶：tokens/s
+DISCOVERY_BURST = 6
+SITE_RATE = 2.0                     # 站内抓取令牌桶：tokens/s
+SITE_BURST = 4
+FETCH_JITTER = 0.25                 # 抓取间隔抖动上限（秒）
+
 # ---- AI 提示词（C-10：统一在配置文件设置）----
 AI_SELECT_PROMPT = (
     "分析下列问题及其候选回答。每题优先选择来自真实经历、给出具体方向或可操作建议、"
@@ -67,18 +78,19 @@ AI_SELECT_PROMPT = (
     "按编号逐行输出选择，格式为 1:A、2:C、3:B，每行一个编号，只输出选择结果。"
 )
 AI_ANALYZE_PROMPT = (
-    "根据以下压力测试各维度得分，用状态描述性语言给出简短分析。"
+    "根据以下状态描述各维度得分，用状态描述性语言给出简短分析。"
     "不要使用诊断性表述，不要给出‘你患有’‘你确诊’等结论。"
 )
 CHAT_MODEL = "zhida-thinking-1p5"
 
 # ---- 文案 ----
 TEXT_SELECT_HINT = "请选择最接近你最近真实状态的选项"
-SKIP_LABEL = "跳过"
-SUBMIT_LABEL = "提交测试"
+SUBMIT_LABEL = "个性化推荐"          # 前端实际文案（前端硬编码，此常量仅留参考）
+SKIP_LABEL = ""                      # 无跳过按钮——不选择即视为未答，降低心理敏感度
 LOGIN_REQUIRED_MSG = "请先登录知乎账号"
 NO_ANSWER_MSG = "未完成足够题目，请至少选择一题"
 DEGRADED_MSG = "部分内容加载失败，已展示可用结果"
+RECOMMEND_EMPTY_USER_MSG = "暂时没有可用推荐，请稍后再试"
 CRISIS_HELP_MSG = "如果你正在经历难以承受的情绪，建议联系专业人士或拨打心理援助热线"
 
 # ---- 会话（C-08：不持久化，仅内存）----

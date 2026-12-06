@@ -10,20 +10,32 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 
+from .cache import TTLCache
+from .chat_utils import normalize_chat_text
+from .rate_limit import TokenBucket
 from .topics import TopicInference
 from .zhihu_client import build_open_client
 from ..settings import (
     AI_SELECT_PROMPT,
+    ANSWER_CACHE_TTL,
     ANSWER_FETCH_DELAY,
     CHAT_MODEL,
+    DISCOVERY_BURST,
+    DISCOVERY_RATE,
     MAX_CALLS_PER_REQUEST,
     RECOMMEND_ANSWER_COUNT,
     RECOMMEND_QUESTION_COUNT,
 )
+
+logger = logging.getLogger(__name__)
+answer_cache = TTLCache()
+discovery_bucket = TokenBucket(DISCOVERY_RATE, DISCOVERY_BURST)
 
 
 @dataclass(frozen=True)
@@ -69,29 +81,45 @@ def _build_batch_select_prompt(entries: list[tuple[dict, list[dict]]]) -> str:
                 for label, cand in zip(labels, candidates)
             },
         })
-    expected = "、".join(
-        f"{i}:{'/'.join(chr(65 + j) for j in range(len(cands)))}"
+    expected = "；".join(
+        f"{i}:{chr(65 + len(cands) - 1)}"
         for i, (_, cands) in enumerate(entries, start=1)
     )
     return (
         f"{AI_SELECT_PROMPT}\n"
         f"以下是待分析的内容（JSON）：\n"
         f"{json.dumps({'problems': problems}, ensure_ascii=False)}\n"
-        f"只输出 {expected} 形式的编号与字母。"
+        f"必须逐行输出，每行一个「编号:字母」，例如 {expected}；"
+        f"不要输出解释、JSON、题号汉字或额外文字。"
     )
 
 
 def _parse_batch_choices(content: str, counts: dict[int, int]) -> dict[int, int]:
-    """解析 `1:A` / `2：C` 形式的批量选择 -> {题号索引: 候选索引}。"""
+    """兼容多种模型输出格式，返回 {题号索引: 候选索引}。"""
+    text = unicodedata.normalize("NFKC", normalize_chat_text(content)).upper()
     choices: dict[int, int] = {}
-    for line in (content or "").splitlines():
-        match = re.search(r"(?:^|[^\d])(\d+)\s*[:：.、]\s*([A-Z])\b", line.strip().upper())
-        if not match:
-            continue
-        index = int(match.group(1)) - 1
-        answer = ord(match.group(2)) - ord("A")
+
+    def put(number: int, letter: str) -> None:
+        index = number - 1
+        answer = ord(letter) - ord("A")
         if index in counts and 0 <= answer < counts[index] and index not in choices:
             choices[index] = answer
+
+    # JSON / 伪 JSON：{"1":"A", "2":"B"} 或 '1': 'C'
+    for match in re.finditer(r"[\"']?(\d+)[\"']?\s*:\s*[\"']?([A-Z])[\"']?", text):
+        put(int(match.group(1)), match.group(2))
+
+    # 编号行：1:A / 1. A / 1) A / 第1题：A / 问题1：A
+    for match in re.finditer(r"(?:第|问题)?\s*(\d+)\s*(?:题)?\s*[:.、)\-]\s*([A-Z])\b", text):
+        put(int(match.group(1)), match.group(2))
+
+    # 纯字母序列：A B C D E（仅在数量完全匹配时采用，避免误判解释文本）
+    if not choices:
+        letters = re.findall(r"\b[A-Z]\b", text)
+        if len(letters) == len(counts):
+            for index, letter in enumerate(letters):
+                put(index + 1, letter)
+
     return choices
 
 
@@ -120,16 +148,20 @@ def recommend(
             (), topics, calls_used, True, "调用上限不足，未执行推荐", False
         )
 
-    # 1) 话题 → 问题（v7：目标 5 个）
-    try:
-        questions = client.recommend_questions(
-            query=query, count=RECOMMEND_QUESTION_COUNT, max_calls=1,
-        )
-        calls_used += 1
-    except Exception as exc:
-        return RecommendResult(
-            (), topics, calls_used, True, f"问题推荐失败：{type(exc).__name__}", False
-        )
+    # 1) 话题 → 问题（v8：优先复用 topics 阶段已取的问题）
+    if topics.recommended_rows:
+        questions = list(topics.recommended_rows)
+    else:
+        try:
+            discovery_bucket.acquire()
+            questions = client.recommend_questions(
+                query=query, count=RECOMMEND_QUESTION_COUNT, max_calls=1,
+            )
+            calls_used += 1
+        except Exception as exc:
+            return RecommendResult(
+                (), topics, calls_used, True, f"问题推荐失败：{type(exc).__name__}", False
+            )
 
     collected: list[tuple[dict, list[dict]]] = []
     answer_attempted = False
@@ -137,15 +169,24 @@ def recommend(
         url = question.get("url") or ""
         if not url:
             continue
-        if answer_attempted and spacing > 0:
-            time.sleep(spacing)
-        answer_attempted = True
-        # 2) 问题 → 候选回答（v7：每题 3 条，同一接口调用）
-        try:
-            answer_data = client.question_answers(
-                url, limit=RECOMMEND_ANSWER_COUNT, max_calls=1,
+
+        def load_answers(_url=url):
+            discovery_bucket.acquire()
+            return client.question_answers(
+                _url, limit=RECOMMEND_ANSWER_COUNT, max_calls=1,
             )
-            calls_used += 1
+
+        try:
+            answer_data, hit = answer_cache.get_or_load(
+                ("answers", url, RECOMMEND_ANSWER_COUNT),
+                load_answers,
+                ttl=ANSWER_CACHE_TTL,
+            )
+            if not hit:
+                calls_used += 1
+                if answer_attempted and spacing > 0:
+                    time.sleep(spacing)
+                answer_attempted = True
         except Exception as exc:
             degraded = True
             messages.append(f"回答获取失败：{type(exc).__name__}")
@@ -177,26 +218,46 @@ def recommend(
 
     # 3) 阈值门控：非阈值 0 chat；阈值 1 次批量 chat
     selections: dict[int, int] = {}
+    ai_failed = False
     if special:
         ai_filtered = True
         try:
             response = client.chat(
                 _build_batch_select_prompt(collected), model=CHAT_MODEL, retry=False
             )
-            selections = _parse_batch_choices(
-                response.get("content") or "",
-                {i: len(cands) for i, (_, cands) in enumerate(collected)},
+            if not isinstance(response, dict):
+                raise TypeError(f"chat response type={type(response).__name__}")
+            counts = {i: len(cands) for i, (_, cands) in enumerate(collected)}
+            content = normalize_chat_text(response.get("content"))
+            reasoning_raw = response.get("reasoning") or response.get("reasoning_content")
+            reasoning = normalize_chat_text(reasoning_raw)
+            logger.info(
+                "batch select response content_type=%s reasoning_type=%s finish_reason=%s keys=%s",
+                type(response.get("content")).__name__,
+                type(reasoning_raw).__name__,
+                response.get("finish_reason") or "",
+                sorted(response.keys()),
             )
+            selections = _parse_batch_choices(content, counts)
+            if len(selections) < len(counts) and reasoning:
+                for index, answer in _parse_batch_choices(reasoning, counts).items():
+                    selections.setdefault(index, answer)
+            logger.info("batch select parsed=%s", selections)
         except Exception:
+            ai_failed = True
             degraded = True
-            messages.append("AI 筛选失败，已取第 1 条")
+            logger.exception("batch select failed")
+            messages.append("AI 服务暂不可用，已取第 1 条")
+
+    if special and not selections and not ai_failed:
+        degraded = True
+        messages.append("AI 输出格式无法解析，已全部取第 1 条")
 
     items: list[RecommendItem] = []
     for index, (question, candidates) in enumerate(collected):
         if special:
             choice = selections.get(index, 0)
-            if index not in selections:
-                degraded = True
+            if index not in selections and selections:
                 messages.append(f"第 {index + 1} 题 AI 选择无效，已取第 1 条")
             answer = {
                 "summary": candidates[choice]["summary"],

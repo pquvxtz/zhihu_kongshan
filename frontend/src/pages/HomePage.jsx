@@ -35,7 +35,7 @@ function QuestionCard({ question, answer, onAnswer }) {
             >
               {isImage ? (
                 <>
-                  <img src={opt.image} alt={`${key} 选项`} />
+                  <img src={opt.image} alt={`${key} 选项`} loading="lazy" decoding="async" />
                   <span className="option-key">{key}</span>
                 </>
               ) : (

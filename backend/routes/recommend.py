@@ -7,6 +7,7 @@ from backend.services.recommender import recommend
 from backend.services.topics import infer_topics
 from backend.services.zhihu_client import build_open_client, site_cookie
 from backend.routes.submit import RESULT_SESSION_KEY
+from backend.settings import RECOMMEND_EMPTY_USER_MSG
 
 bp = Blueprint("recommend", __name__, url_prefix="/api")
 
@@ -37,6 +38,7 @@ def recommend_endpoint():
     except Exception as exc:
         return jsonify({"error": f"推荐失败：{type(exc).__name__}"}), 500
 
+    user_message = "" if result.items else RECOMMEND_EMPTY_USER_MSG
     return jsonify({
         "items": [
             {
@@ -51,6 +53,6 @@ def recommend_endpoint():
         "calls_used": result.calls_used,
         "degraded": result.degraded,
         "ai_filtered": result.ai_filtered,
-        "message": result.message,
+        "user_message": user_message,
         "crisis": False,
     })
