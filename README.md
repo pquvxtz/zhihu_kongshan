@@ -353,19 +353,8 @@ python -m unittest discover -s backend/tests -v
 
 以下文档仅用于本地开发与提报，已加入 `.gitignore`，不随仓库提交：`项目需求.md`、`需求更新.md`、`低敏感度问题.md`、`产品说明计划书.md`、`draft/`、`image*.png`。
 
-### 12.2 `draft/spekit_pipeline_web/`（本地过程文档，不入库）
 
-| 类别 | 文件 |
-| --- | --- |
-| 宪章与需求 | `constitution.md`、`requirements.md`、`requirements-increment.md`、`user-story-map.md` |
-| 设计与交互 | `design.md`、`design-increment.md`、`interaction-spec.md` |
-| 任务与流程 | `tasks.md`、`tasks-increment.md`、`workflow.md` |
-| 调研与核对 | `spike-report.md`、`impact-analysis.md`、`doc-code-reconcile.md`、`consistency-check.md`、`clarification-log.md` |
-| 非功能与验收 | `nfr.md`、`deployment.md`、`checklist.md` |
-
-该目录是规格与历史归档，不是运行时代码。`draft/stress_model/` 是基于浏览话题的曝光模型，**未接入 Web 应用**，问卷计分由 `backend/services/scoring.py` 独立实现。
-
-### 12.3 `api_md/`
+### 12.2 `api_md/`
 
 | 文件 | 能力 |
 | --- | --- |
@@ -377,7 +366,7 @@ python -m unittest discover -s backend/tests -v
 | `chat_api.md` | 直答 Chat |
 | `zhihu_search.md` / `global_search.md` | 站内 / 全网搜索 |
 
-### 12.4 配置与部署文件
+### 12.3 配置与部署文件
 
 `Dockerfile`、`.dockerignore`、`cloudbaserc.json`、`pyrightconfig.json`、`.gitignore`。
 
