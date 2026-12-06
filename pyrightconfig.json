@@ -1,0 +1,4 @@
+{
+  "extraPaths": ["raw_py"],
+  "exclude": ["frontend", "frontend/dist"]
+}

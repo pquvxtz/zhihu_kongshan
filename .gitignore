@@ -1,0 +1,39 @@
+# 凭据与运行时密钥（绝不入版本库）
+raw_py/config.yaml
+cloudrun/flask_secret.txt
+cloudbaserc.json
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+
+# 前端
+frontend/node_modules/
+frontend/dist/
+
+# 云托管本地构建缓存
+.cloudbase/
+
+# IDE/助手本地数据（不入库，也不要删除）
+.workbuddy/
+
+# 产品化流程与提报过程文档（不入库，避免泄露开发流程）
+draft/
+项目需求.md
+需求更新.md
+低敏感度问题.md
+产品说明计划书.md
+image*.png
+
+# 用户行为分析工具与可能含个人数据的运行时产物（预防性忽略）
+raw_py/stress_analyze.py
+data/
+*.csv
+*.jsonl
+*.log
+*.pem
+*.key
+*.p12

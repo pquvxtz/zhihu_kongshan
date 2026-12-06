@@ -1,335 +1,433 @@
-# 知乎开放平台数据获取（热榜 / 个人回答 / 参与话题）
+# 看山 × 空山（KAN SHAN × KONG SHAN）
 
-基于 conda 环境 `zhihu_env`（Python 3.12）。HTTP 层一律用标准库 `urllib`，配置解析依赖 PyYAML；不依赖任何浏览器自动化。
+一个面向知乎浏览场景的**低敏感度压力状态反馈 + 正能量问答推荐** Web 应用。用户通过知乎 OAuth 登录后，在一次浏览流里看到热榜与轻量状态题，提交后获得鼓励语与基于兴趣话题的正能量问答推荐，帮助缓解学习、工作与生活中的压力感。
 
-```bash
-conda activate zhihu_env && pip install -r requirements.txt
+> 知乎黑客松 S3 参赛作品。前端 React + Vite，后端 Flask，二者打包在同一个腾讯云开发 CloudRun 容器中，同源访问 `/api`，无需 CORS。
+
+---
+
+## 1. 项目定位与边界
+
+### 背景
+
+知乎社区中有大量真实经验分享，也夹杂着负能量内容。用户在已有压力的情况下继续接触这类内容，可能进一步放大焦虑与无力感。本项目尝试在浏览路径中插入一个轻量、低自我暴露的状态反馈环节，并用 AI 从候选回答中挑选**来自真实经历、能给出具体方向、语气鼓励**的内容。
+
+### 目标
+
+- 用**低敏感度题目**代替直接询问焦虑、抑郁等敏感状态。
+- 不诊断、不下结论，只给状态描述与鼓励语。
+- 基于用户创作标签与平台推荐问题推断兴趣，不读取浏览历史。
+- 用知乎开放平台能力获取热榜、问题、回答和直答能力。
+
+### 三条红线
+
+| 边界 | 说明 |
+| --- | --- |
+| 不诊断 | 结果不得表述为“你患有抑郁/焦虑”；危机表达出现时直接展示求助渠道 |
+| 不读浏览历史 | 兴趣只来自创作内容标签与平台推荐问题标签 |
+| 不持久化 | 无数据库、无落盘答案明细；仅在签名会话 Cookie 中保存最近一次结果摘要 |
+
+---
+
+## 2. 功能与用户流程
+
+| 阶段 | 页面 / 组件 | 后端能力 | 结果 |
+| --- | --- | --- | --- |
+| 1. 引导登录 | `frontend/src/pages/LoginPage.jsx` | `GET /api/auth/login` | 知乎 OAuth 授权，成功后直接跳首页 |
+| 2. 首页浏览 | `frontend/src/pages/HomePage.jsx` | `GET /api/home` | 20 条热榜 + 10 道题（6 文字 + 4 图片），每 2 条热榜插 1 题 |
+| 3. 提交作答 | `frontend/src/pages/HomePage.jsx` | `POST /api/submit` | 计分、维度分析、AI 状态描述、2 句鼓励语 |
+| 4. 查看推荐 | `frontend/src/pages/ResultPage.jsx` | `POST /api/recommend` | 兴趣话题 → 问题 → 候选回答 → AI 选 1 条真实经历中的方向性回答 + 原文链接 |
+| 5. 危机分支 | `ResultPage.jsx` | `analysis.py` 危机词检测 | 命中高风险表达时跳过评分，展示求助渠道 |
+
+### 已实现的 UX 约定
+
+- 品牌：中文「看山 × 空山」，英文副标题 `KAN SHAN × KONG SHAN`。
+- 首页与结果页为治愈系主题，引导页无页眉。
+- 登录成功后直接进首页；未登录访问首页 / 结果页会被拦回引导页。
+- 已登录状态显示「已登录」与「首页」，不再显示「登录」按钮。
+- 题目区不显示“测试”“睡眠与恢复”等敏感字样；不显示“已选择 N / M 项”。
+- 提交按钮文案为「个性化推荐」，不显示“跳过”，不选择即视为未答。
+- 结果页不展示分数，展示「今日一句」鼓励语。
+- 推荐回答直接展示正文，并在下方保留知乎原文链接。
+
+---
+
+## 3. 技术栈与架构
+
+| 层 | 技术 |
+| --- | --- |
+| 前端 | React 18.3.1、ReactDOM 18.3.1、Vite ^5.4.11、@vitejs/plugin-react ^4.3.4 |
+| 后端 | Python 3.12、Flask >=3.0、PyYAML >=6.0、gunicorn 22.0.0 |
+| 部署 | 腾讯云开发 CloudRun 容器，`python:3.12-slim` 镜像，`0.0.0.0:${PORT}` |
+| 知乎能力 | OAuth 登录、热榜、创作内容、问题推荐、问题回答、直答 Chat |
+| 会话 | Flask 签名 Session Cookie，`HttpOnly` / `SameSite=Lax` / `Secure` 可开启 |
+
+```text
+浏览器
+  │  React SPA（同源 /api）
+  ↓
+CloudRun 网关（HTTPS，ProxyFix 透传 X-Forwarded-*）
+  ↓
+gunicorn → Flask app
+  ↓
+backend/routes/* → backend/services/*
+  ↓
+raw_py/zhihu_api.py → 知乎开放平台 / 知乎站内只读页面
 ```
 
-接口来自本目录下的开放平台文档，已替换掉旧的 Cookie 方案：现在统一走
-`https://developer.zhihu.com`，`Authorization: Bearer <access_secret>` + 秒级 `X-Request-Timestamp`。
+`backend/services/zhihu_client.py` 把 `raw_py/` 加入 `sys.path`，复用 `config.py` 与 `zhihu_api.py`，避免重写 HTTP 层。`topics.py` 在兴趣推断时调用 `user_content_topics.py`，后者依赖 `topics_extract.py` 的纯函数完成话题清洗与去重。
 
+---
+
+## 4. 目录结构
+
+```text
+.
+├── backend/                       # Flask 应用
+│   ├── app.py                     # 入口、静态托管、登录守卫、ProxyFix、路由注册
+│   ├── settings.py                # 题数、阈值、提示词、文案、额度上限
+│   ├── routes/                    # auth / home / submit / recommend / health
+│   ├── services/                  # auth / questions / scoring / analysis / topics / recommender / zhihu_client
+│   ├── tests/                     # 28 个后端单元测试
+│   └── requirements.txt           # Flask + PyYAML
+├── frontend/                      # React + Vite
+│   ├── src/                       # App.jsx、apiClient.js、pages/*
+│   ├── public/pressure_png/       # 16 张图片题资源 g1-1…g4-4
+│   └── dist/                      # 构建产物，由 Flask 同源托管
+├── raw_py/                        # 仅保留 Web 链路依赖的知乎客户端模块
+│   ├── config.py                  # 配置加载、凭据优先级、脱敏
+│   ├── config.example.yaml        # 配置模板
+│   ├── config.yaml                # 本地配置，已 gitignore
+│   ├── zhihu_api.py               # 开放平台 HTTP 客户端与 OAuth 客户端
+│   ├── user_content_topics.py     # 创作内容 + 话题标签（纯 HTTP）
+│   ├── topics_extract.py          # 话题名称清洗 / 去重纯函数
+│   └── requirements.txt           # PyYAML
+├── api_md/                        # 知乎开放平台接口文档（参考）
+├── cloudrun/                      # 容器运行密钥（flask_secret.txt，已 gitignore）
+├── draft/                         # 规格、设计、验收与历史归档
+│   ├── speikit_pipeline_web/      # 18 份规格 / 设计 / 验收文档
+│   └── stress_model/              # 未接入 Web 的浏览曝光模型（历史探索）
+├── promotional/                   # 项目封面与图标素材
+├── Dockerfile                     # CloudRun 一体化镜像构建
+├── .dockerignore                  # 构建上下文裁剪
+├── cloudbaserc.json               # CloudBase 环境与服务配置
+├── pyrightconfig.json             # 静态检查路径（extraPaths=raw_py）
+├── encourage.md                   # 结果页鼓励语（40 行）
+└── README.md                      # 本文档
 ```
-raw_py/
-├─ config.py            # 读取 config.yaml，凭据优先级与脱敏
-├─ zhihu_api.py         # 开放平台客户端：信封解析、错误码分类、分页、字段归一化
-├─ exporter.py          # 导出 JSON / CSV(utf-8-sig) / Markdown
-├─ cli.py               # hot / answers / topics / whoami
-├─ topics_extract.py    # 问题页话题标签的解析与合并（配合浏览器采集）
-├─ topic_counter.py     # 从 JSON 的 href 抓取话题并统计次数
-├─ user_content_topics.py  # 我的创作内容 + 每条对应的话题（纯 HTTP，无浏览器）
-├─ topic_qa.py          # 话题 → 推荐问题 → 回答，交替展示（额度敏感）
-├─ weekly_report.py     # 一周话题汇总：真实数据 + 直答 API 归类
-├─ config.example.yaml  # 配置模板
-└─ requirements.txt     # PyYAML
-```
 
-## 1. 配置
+`项目需求.md`、`需求更新.md`、`低敏感度问题.md`、`产品说明计划书.md`、`draft/`、`image*.png` 为本地开发过程与提报材料，已加入 `.gitignore`，不随仓库提交。`project-cover.PNG`、`project-icon.PNG` 与 `promotional/` 为提报素材，不参与运行。
 
-```bash
-copy config.example.yaml config.yaml
-```
+---
 
-```yaml
-zhihu:
-  access_secret: "<your_access_secret>"   # 开放平台控制台获取
-  oauth_token: ""                         # 可选，查他人已授权数据时发送 X-OAuth-Token
-  cookie: "<从 DevTools Network 复制的完整 Cookie 请求头>"  # 站内话题页只读抓取用，敏感
-  base_url: "https://developer.zhihu.com"
-  timeout: 20
-  max_retries: 3
-  retry_backoff: 2
-  delay: 0.5
-export:
-  out_dir: "data"
-  formats: [json, csv, md]
-```
+## 5. 快速开始
 
-凭据优先级：**`--access-secret` > 环境变量 `ZHIHU_ACCESS_SECRET` > `config.yaml`**。
-站内话题页 Cookie 优先级：**`--cookie` > 环境变量 `ZHIHU_COOKIE` > `config.yaml`**。
-`config.yaml` 已在 `.gitignore` 里；占位符（`<...>`、`your_access_secret`、`your_cookie`）或空串视为未配置，避免拿模板值发请求。
-
-> 本项目不采集、不读取、不存储用户的浏览/阅读历史。原先的历史记录采集链路已整体下线并归档到 `archive/`（不维护、不被任何模块调用）。
-
-终端里的凭据默认脱敏（`sk_l******3456`），需要看明文加 `--show-secret`。
-
-## 2. 用法
+### 5.1 后端
 
 ```bash
 conda activate zhihu_env
-
-python cli.py whoami              # 校验凭据，打印内容总数
-python cli.py hot                 # 热榜，默认 30 条（接口上限 30）
-python cli.py answers --max 50    # 我的回答，默认 50 条
-python cli.py answers --max 0     # 全部回答（自动翻页）
-python cli.py topics              # 参与过的话题汇总 + 统计
-python cli.py topics --kind answer
+pip install -r backend/requirements.txt
+python -m backend.app
 ```
 
-通用参数（写在子命令前后都行）：`--config`、`--access-secret`、`--oauth-token`、`--out`、`--format`、`--no-save`、`-q`。
+服务默认监听 `0.0.0.0:5000`（`PORT` 可覆盖），并同源托管 `frontend/dist`。
 
-导出默认按 `config.yaml` 的 `export` 段，在 `data/` 下生成 `<命令>_<时间戳>.json/.csv/.md`；`topics` 额外写一份 `_summary.json`。
-
-## 3. 三个命令对应的文档接口
-
-| 命令 | 接口 | 关键参数 |
-| --- | --- | --- |
-| `hot` | `GET /api/v1/content/hot_list` | `Limit`（默认 30，最大 30，越界服务端回退 30） |
-| `answers` | `GET /api/v1/user/contents` | `ContentType=answer`、`Offset`、`Limit`（最大 50）、`SortField`、`SortOrder` |
-| `topics` | 同上两次调用 | `ContentType=answer` + `ContentType=question`，按标题合并去重 |
-
-**关于“参与过的话题”**：开放平台返回的 `ContentItem` 没有 topic 字段，能拿到的最细粒度是“问题”——回答过的问题（`ContentType=answer`，`Title` 就是问题标题）和自己提出的问题（`ContentType=question`）。所以 `topics` 做的是这两类合并，`participation` 列出 `answered`/`asked`，并把同一问题的点赞、评论、收藏累加。终端末尾另给一份按内容类型统计的概览。
-
-字段归一化后：`CreatedAt` 时间戳转 `YYYY-MM-DD HH:MM:SS`，`Summary` 去 HTML 标签与实体，CSV 用 `utf-8-sig`（Excel 双击不乱码）。
-
-## 4. 推荐问题与话题（额度敏感）
-
-问题推荐走 `GET /api/v1/user/question_recommendations`，「问题发现」额度每天 100 次（未实名 10 次）。
-因此 `recommend_questions()` **只发一次请求**：
-
-- `request(..., retry=False)`：失败直接抛出，不自动重发，避免一次误配置烧掉多次额度；
-- 断言本次调用增量 `> max_calls`（默认 1）即报错；
-- `Query` 留空表示按账号画像推荐（文档明确：传空串会被判 10001，所以空值不发送该参数）。
-
-```python
-rows = zh.recommend_questions(count=5)        # 只调一次
-```
-
-同一额度下的回答接口 `question_answers()` 遵循同样的约束。把两者串起来按话题出问答的
-命令行工具见 4.3。
-
-话题不在开放平台里：`content_detail` 只返回正文，且**匿名** HTTP 取问题页会 403 与登录墙。
-带上登录 Cookie 后站内通道即可用（见 4.2 的纯 HTTP 实现）。下面这条是历史路径：
-浏览器渲染后读 DOM（问题标题下方的 `a[href*="/topic/"]`），对应的采集实现
-`user_topics.py` 已归档到 `legacy/`，此处只保留 `topics_extract.py` 的离线合并用法：
+### 5.2 前端开发
 
 ```bash
-python topics_extract.py --merge data/recommendations_browser_raw.json \
-                        --rows data/recommendations_<时间戳>.json \
-                        --out data/recommendations_with_topics.json \
-                        --md  data/recommendations_with_topics.md
+cd frontend
+npm install
+npm run dev
 ```
 
-`topics_extract.py` 只做纯解析与合并：剥离话题卡片的「94% 知友推荐 · 1.1 万人评价」噪声、去零宽字符、按 `topic_id`（无 ID 时按名称）去重、逐问题标记 `ok / empty / missing`。
+Vite 开发端口 `5173`，把 `/api` 代理到 `http://127.0.0.1:5000`。
 
-### 4.1 任意 JSON 的话题统计
-
-`topic_counter.py` 从任意 JSON 中找出含 `href` / `url` / `Url` 的记录，用纯 HTTP
-请求对应的问题页 / 回答页 / 文章页，解析 HTML 中 `data-zop-question` 属性里的
-`topics` 并统计次数。问题页与回答页归到同一个问题，避免重复计数。
+### 5.3 生成前端产物
 
 ```bash
-# JSON 文件（任意含 href/url 的导出结果，例如 data/recommendations_<时间戳>.json）
-python topic_counter.py data/recommendations_20261205_090322.json \
-  --out data/topics_count.json --md data/topics_count.md
-
-# 标准输入
-Get-Content data/recommendations_20261205_090322.json -Raw | python topic_counter.py --stdin
-
-# 直接传 JSON 字符串
-python topic_counter.py --json '[{"href":"https://www.zhihu.com/question/1"}]'
+cd frontend
+npm install
+npm run build
 ```
 
-不使用 Chrome / DrissionPage。Cookie 从 `config.yaml` 的 `zhihu.cookie` 读取，
-也可用 `--cookie` 或 `ZHIHU_COOKIE` 覆盖。页面话题缓存在 `data/topic_cache.json`，
-重跑不会重复请求同一页面；`--retry-failed` 只重试上次失败的页面。
+产物输出到 `frontend/dist/`，由 Flask 的 `/`、`/assets/*`、`/pressure_png/*` 路由托管。任何前端源码改动后都必须重新构建，否则线上仍使用旧产物。
 
-作为库调用时可直接传 Python 对象：
-
-```python
-import topic_counter as tc
-report = tc.analyze_data(rows, source="recommendations")
-print(report["topic_counts"])
-```
-
-### 4.2 我的创作内容 + 对应话题（纯 HTTP）
-
-`user_content_topics.py` 把「内容清单」和「话题标签」两件事串起来，全程 `urllib`，
-不启动 Chrome / DrissionPage / Playwright：
+### 5.4 配置模板
 
 ```bash
-python user_content_topics.py                     # 本人全部内容 + 话题
-python user_content_topics.py --types answer --max-items 50
-python user_content_topics.py --since 2026-11-01  # 只处理该日期之后的创作
-python user_content_topics.py --no-topics         # 只出内容清单
-python user_content_topics.py --offline content_topics/content_topics_xxx.json \
-       --cache content_topics/topic_cache.json --no-topics   # 用缓存离线重算
-python user_content_topics.py --oauth-token <token>          # 已授权用户的公开创作
+copy raw_py\config.example.yaml raw_py\config.yaml
 ```
 
-**内容清单**走 `GET /api/v1/user/contents`，默认 `ContentType=all`（一次翻页即覆盖
-回答/文章/视频/想法/问题，请求次数最少；显式 `--types` 才逐类拉取），只认
-`Paging.IsEnd` / `Paging.NextOffset`。不传 `X-OAuth-Token` 是本人数据，传了就是该
-OAuth 凭证对应的已授权用户，开放范围与 `user_content.md` 一致。
+`config.yaml` 已加入 `.gitignore`，不要提交到仓库。凭据优先级为：**环境变量 > `config.yaml` > 默认值**。
 
-**话题**不在开放平台里（`ContentItem` 无 topic 字段，`content_detail` 只返回正文），
-因此按内容类型走站内只读 HTTP，逐级回退并记录命中来源：
+---
 
-| 类型 | 取数顺序 |
-| --- | --- |
-| answer | `api/v4/answers/{id}?include=question.topics` → 回答页 `data-zop-question` → `meta keywords` |
-| question | 问题页 `data-zop-question` → `js-initialData` → `meta keywords` |
-| article | 文章页 `js-initialData` 的 `topics` → `meta keywords` |
-| pin | 想法页 `js-initialData` 的 topics → 正文 `#话题` 标签 |
-| zvideo | 视频页 `js-initialData` → `meta keywords` |
+## 6. 题目体系与计分
 
-回答走 api/v4 一次就能拿到话题（含话题 ID），比抓整页 HTML 省得多；页面只在接口
-没给出话题时才请求。站内通道需要登录态，Cookie 同样取自 `zhihu.cookie`（可用
-`--cookie` / `ZHIHU_COOKIE` 覆盖），匿名请求会被 403 拦截。
+### 6.1 题库
 
-逐条状态分四种：`ok`（取到话题）、`empty`（内容本身没挂话题标签）、`error`
-（请求失败或被风控拦截）、`unsupported`（链接无法定位内容页）。话题按内容页缓存在
-`<out-dir>/topic_cache.json`，重跑不重复请求，`--fresh` 强制重取。
+- 题库来源：`低敏感度问题.md`，共 30 道低自我暴露状态描述题。
+- 8 个维度：睡眠与恢复、负荷与失控、烦躁与紧张、精力与兴趣、注意与效率、躯体信号、支持与连接、恢复行为。
+- 5 种选项体系：F 频率、C 次数、I 影响、G 资源频率、R 资源数量。
+- 统一 A/B/C/D 四选项，计分 `A=0、B=1、C=2、D=3`，资源题已按“资源多 → 资源少”排列，不需要反向计分。
 
-落盘 `content_topics/content_topics_<时间戳>.{json,csv,md}`：Markdown 含话题分布
-（次数、涉及内容类型、话题 ID）与逐条明细（话题、取值来源、状态），CSV 用
-`utf-8-sig`。离线用例见 `tests/test_user_content_topics.py`（44 个，全部注入假响应，
-不访问网络）。
+### 6.2 本次展示的 10 题
 
-### 4.3 话题 → 推荐问题 → 回答（交替展示）
+- 6 道文字题：由 `backend/services/questions.py` 按 8 维度均匀、确定性抽取。
+- 4 道图片题：g1–g4，每题 4 张图对应 A/B/C/D，共 16 张资源。
+- 图片题题干：
+  - g1：最近的工作情况是？
+  - g2：目前正在进行的学习/工作剩余时间是？
+  - g3：最近的工作内容是？
+  - g4：目前的心境是？
+- 首页把 20 条热榜与 10 道题交错：每 2 条热榜后插 1 题。
 
-`topic_qa.py` 给定话题，取该话题下的推荐问题，再取每个问题的回答摘要，按
-「问题 → 回答1 → 回答2 …」交替输出，而不是把问题堆在前面、回答堆在后面。
-两个接口都来自开放平台文档：
+### 6.3 计分与结果
 
-| 步骤 | 接口 | 文档 |
-| --- | --- | --- |
-| 取推荐问题 | `GET /api/v1/user/question_recommendations` | `question_recommand.md` |
-| 取问题回答 | `GET /api/v1/content/question_answers` | `question_answer.md` |
+- 已答题目：`百分比 = 总分 / (已答题数 × 3) × 100`。
+- 跳题不进入分母；全部跳过返回“请至少选择一题”。
+- 百分比阈值 `PERCENT_THRESHOLD = 50`：达到阈值走专项推荐分支。
+- 输出维度分与维度百分比，取前两个较高维度做状态描述。
+- AI 使用 `zhida-thinking-1p5`，提示词明确禁止“你患有 / 你确诊”等诊断性表述。
+- AI 失败时降级为本地描述；AI 输出命中危机词同样跳转求助渠道。
+- 结果页从 `encourage.md` 随机取 2 句鼓励语；文件缺失时有固定兜底。
 
-```bash
-python topic_qa.py 人工智能 大模型            # 两个话题，各 4 个问题
-python topic_qa.py --topics-file topics.txt  # 每行一个话题（与命令行话题合并）
-python topic_qa.py 人工智能 --answers 3 --budget 20
-python topic_qa.py --profile                 # 不传话题，按账号画像推荐
-python topic_qa.py 人工智能 --out d:/qa      # 指定落盘目录
-python topic_qa.py 人工智能 --dry-run        # 只打印计划与额度预算，不调接口
-```
+> 该题库去除了直接危机条目，**不能用于危机筛查**。发现高风险表达时应跳出评分逻辑。
 
-**额度是这个模块的核心约束。**两个接口共用「问题发现」额度（默认每租户每日 100 次，
-未实名 10 次），与创作类接口的额度相互独立。因此：
+---
 
-- 每个话题只调推荐接口 **1 次**，每个问题只调回答接口 **1 次**（只取第一页，不自动翻页）；
-- 一个话题最多消耗 `1 + 问题数` 次，默认即 `1 + 4 = 5` 次；
-- 底层 `recommend_questions()` / `question_answers()` 均为 `retry=False`，失败不自动重发，
-  并断言单次调用数不超过 `max_calls`，防止被误改成循环；
-- `--budget` 是总调用次数兜底，耗尽即停，未处理的话题记入 `skipped_topics` 并在报告里标明；
-- `--dry-run` 先算最坏消耗（`plan_budget()`）再决定是否真调，适合试参数。
+## 7. 推荐链路与额度
 
-**失败是局部的，不会中断整批**：推荐失败则该话题标记 `error`（拿不到问题自然无法查回答），
-单个问题失败只写进该问题的 `error`，其余问题照常继续。错误按异常类型标注为
-鉴权失败 / 参数错误 / 频率额度超限 / 额度耗尽 / 风控拒绝。
+### 7.1 兴趣话题推断顺序
 
-话题输入经 `normalize_topics()` 归一化：接受字符串或列表，按中英文逗号和换行拆分、
-去重、丢弃空白项——文档明确 `Query` 传空串会被判 10001，所以空话题不会被发出去。
-话题列表为空且加了 `--profile` 时不发送 `Query`，即按账号画像推荐。
+1. **创作标签**：通过 `raw_py/user_content_topics.py` 读取本人创作内容话题（需要 Cookie）。
+2. **推荐问题标签**：无创作标签时调用 `recommend_questions`，从问题标题做轻量关键词提取。
+3. **默认话题**：以上都不可用时降级为「压力管理」。
 
-落盘到 `--out` 指定目录（默认 `topic_to_qa/`）：**每个话题一个 Markdown，文件名即话题名**，
-同话题重跑覆盖同名文件；另存一份完整 JSON 便于复用。文件名经 `_safe_name()` 清洗，
-替换 `\ / : * ? " < > |` 等非法字符、截到 60 字符、空值兜底为「未命名话题」，
-同批话题清洗后撞名时自动加序号避免互相覆盖。
+全程不读取用户浏览历史。
 
-完整参数：
+### 7.2 推荐调用
 
-| 参数 | 默认 | 说明 |
-| --- | --- | --- |
-| `topics` | — | 话题关键词，位置参数，可给多个 |
-| `--topics-file` | — | 话题文件，每行一个，与命令行话题合并 |
-| `--profile` | 关 | 允许在没有话题时按账号画像推荐 |
-| `-n` / `--questions` | 4 | 每个话题的问题数，上限 20（`RECOMMEND_COUNT_MAX`） |
-| `--answers` | 2 | 每个问题取几条回答，上限 50（`ANSWER_LIMIT_MAX`） |
-| `--budget` | 0 | 「问题发现」调用次数上限，0 不限制 |
-| `--dry-run` | 关 | 只打印计划与额度预算，不调接口 |
-| `--out` | `topic_to_qa` | 落盘目录 |
-| `--no-save` | 关 | 只打印，不写文件 |
-| `--config` | `config.yaml` | 配置文件路径 |
-| `--access-secret` | — | 直接指定 Access Secret，覆盖配置 |
+- `recommend_questions`：只调 1 次，`count=5`。
+- `question_answers`：每个问题各调 1 次，`limit=3`；连续调用之间间隔 `ANSWER_FETCH_DELAY=1.0` 秒，规避短时频率限制（截图显示日额度 45/100 未耗尽，`RateLimited` 属于频率/并发而非日额度）。
+- 话题兜底最多再占 1 次，正常路径实际 7 次；安全上限 `MAX_CALLS_PER_REQUEST=15`（2026-12-06 调整，调大上限不改变实际调用次数，也不解决接口 RateLimited）。
+- 压力百分比 < 50 时**不调用**直答 `chat`，结果页展示每题 3 条候选回答。
+- 压力百分比 ≥ 50 时调用 **1 次批量直答** `chat`，从每题 3 条候选中选 1 条。
+- 直答 `chat` 走独立额度池，不计入问题发现额度。
+- AI 选答提示词优先真实经历、具体方向与鼓励语气，不选空泛安慰或负能量内容。
+- 额度敏感接口统一 `retry=False`，失败不自动重发，不自动翻页。
 
-退出码：`0` 成功，`2` 配置或鉴权错误，`4` 参数错误（未给话题又没加 `--profile`、
-话题文件不存在），`130` 用户中断。
+「问题发现」额度按 API 调用次数计，默认 100 次/日（未实名 10 次），问题推荐与回答接口共用。当前为 5 个问题 × 每个问题 3 条候选回答；单次完整推荐最多消耗 7 次调用（1 次问题推荐 + 5 次回答 + 1 次话题兜底），100 次/日约支持 14 次完整推荐。
 
-## 5. 一周话题汇总（直答 API）
+接口失败、额度耗尽、空数据均返回已得部分 + 降级文案，不白屏。
 
-`chat_api.md` 的直答接口只接受 `model`/`messages`/`stream` 三个字段，**没有账号浏览日志权限**。
-所以「总结我一周关注的话题」不能让模型自己去检索，否则它只能按公开内容反推出近似频次。
-正确做法是把真实数据作为素材喂进提示词：
+---
 
-```python
-from config import load_config
-from zhihu_api import ZhihuOpenClient
-import weekly_report as wr
+## 8. API 一览
 
-zh = ZhihuOpenClient.from_config(load_config("config.yaml"))
-res = wr.run(zh, days=7, model="zhida-thinking-1p5")   # 取数 + 1 次直答
-wr.export_result(res, "data")
-```
-
-提示词的四条约束（见 `weekly_report.PROMPT_TEMPLATE`）：
-
-1. 明确声明素材是创作与提问记录，不是浏览日志，禁止模型声称掌握浏览行为；
-2. 只能使用清单内信息，禁止引入外部检索与编造条数；
-3. 每条内容只能归入一个话题，**话题频次之和必须等于内容总数**（代码会复核，不一致就告警）；
-4. 只输出约定的 JSON，不要 markdown 围栏与解释文字。
-
-`parse_topics()` 容忍 ```json 围栏与前后夹带的解释；`validate()` 清洗脏条目、降序排序并核对频次总和。
-没有数据时直接返回，不调用直答浪费额度。
-
-### 5.1 关于浏览历史
-
-浏览/阅读历史涉及用户隐私，相关采集代码、离线用例、接口响应样本与导出数据已整体剔除，
-归档在 `archive/` 下（`history_exact.py`、`legacy/history.py`、`tests/test_history_exact.py`、
-`read_history_response.md`、`data/recent_viewed*.json`、`data/sample_browse_log.json`）。
-`weekly_report.py` 的 `--history` 注入通道同时下线，周报只统计本人创作与互动。
-
-归档内容不被任何模块导入，也不在运行链路里；Cookie 配置项仅用于站内话题页的只读抓取。
-
-## 6. 鉴权与错误码
-
-响应是统一信封 `{"Code": 0, "Message": "success", "Data": {...}}`，`Code != 0` 时按文档映射：
-
-| Code | 含义 | 异常 | CLI 退出码 |
+| 路径 | 方法 | 说明 | 登录 |
 | --- | --- | --- | --- |
-| 0 | 成功 | — | 0 |
-| 10001 | 参数错误 / 内容不可用 | `ParamError` | 4 |
-| 20001 | 鉴权或授权失败 | `AuthError` | 3 |
-| 30001 | 频率、并发或当日额度超限 | `RateLimited` | 5 |
-| 30002 | 累计成功次数额度耗尽 | `QuotaExceeded` | 5 |
-| 30003 | 请求被风控拒绝 | `RiskRejected` | 5 |
-| 90001 | 服务内部错误 | `ServerError` | 6 |
+| `/api/health` | GET | 健康检查，返回 `{"status":"ok","service":"kanshan-kongshan"}` | 否 |
+| `/api/health-root` | GET | 运行状态，返回 `{"name":"看山×空山","status":"running"}` | 否 |
+| `/api/auth/login` | GET | 返回知乎 OAuth `authorize_url`，凭据不进前端 | 否 |
+| `/api/auth/callback` | GET | 换 token、建会话，302 跳回 `/?login=success` | 否 |
+| `/api/auth/me` | GET | 当前登录状态与基础信息 | 否 |
+| `/api/auth/logout` | POST | 清理会话 | 否 |
+| `/api/home` | GET | 20 条热榜 + 10 道题 | 是 |
+| `/api/submit` | POST | 提交答案，返回分析摘要与鼓励语 | 是 |
+| `/api/recommend` | POST | 生成问题 + 推荐回答 + 链接 | 是 |
+| `/` | GET | 前端 `index.html` | 否 |
+| `/assets/*` | GET | Vite 构建产物 | 否 |
+| `/pressure_png/*` | GET | 图片题资源 | 否 |
 
-配置缺失也是退出码 2。重试只针对网络错误、HTTP 429/5xx 和 90001；`30001` 频率限制**不重试**，避免放大请求。
+`/api/home`、`/api/submit`、`/api/recommend` 由 `before_request` 统一拦截，未登录返回 401。
 
-## 7. 分页规则
+---
 
-严格按 `user_content.md` 的约定：
+## 9. 部署
 
-- 只看 `Paging.IsEnd` 和 `Paging.NextOffset`，不用 `Items` 条数推算偏移；
-- 单页可能被过滤为空（`Items=[]` 但 `IsEnd=false`），仍继续翻页；
-- `IsEnd=false` 却缺 `NextOffset`，或 `NextOffset` 没推进时，停止并给出提示，不重复请求；
-- 到 `max_pages`（默认 100）上限时提示结果可能不完整。
+### 9.1 线上信息
 
-## 8. 作为库调用
+| 项 | 值 |
+| --- | --- |
+| CloudBase 环境 | `<YOUR_TCB_ENV_ID>`（本地填写，不入库） |
+| 服务 | `<YOUR_CLOUDRUN_SERVICE_NAME>`（容器型，`PUBLIC` 公网访问） |
+| 线上版本 | 由 `tcb cloudrun detail` 查询，不在公开 README 中固化 |
+| 服务地址 | 以实际部署分配或自定义域名为准，不在公开 README 中固化 |
+| 健康检查 | `GET /api/health` → 200 JSON |
+| 规格 | 0.5 核 / 1 GB，最小 1 实例（免冷启动），最大 3 实例 |
+| 端口 | 容器监听 `5000`，由 `PORT` 注入 |
+| 资源 | 仅 CloudRun，无数据库 / 云函数 / 静态托管 |
 
-```python
-from config import load_config
-from zhihu_api import ZhihuOpenClient
+本地部署前，复制 `cloudbaserc.example.json` 为 `cloudbaserc.json` 并填写真实环境 ID 与服务名；`cloudbaserc.json` 已加入 `.gitignore`，不会提交。控制台链接也只在本机保存，不写入公开 README。
 
-cfg = load_config("config.yaml")
-zh = ZhihuOpenClient.from_config(cfg)
+### 9.2 镜像要点
 
-print(zh.verify())                       # {'ok': True, 'secret': 'sk_l******3456', ...}
-hot = zh.hot_list(limit=20)              # list[dict]
-rows = zh.answers(max_items=100)         # 我的回答
-topics = zh.participated_questions()     # 参与过的问题
-print(hot[0]["title"], rows[0]["like_count"], len(topics))
+- 基础镜像 `python:3.12-slim`。
+- 安装 `backend/requirements.txt` 与 `gunicorn==22.0.0`。
+- 复制 `backend/`、`raw_py/`、`encourage.md`、`cloudrun/flask_secret.txt`、`frontend/dist/`。
+- 从 GitHub 克隆后，先复制 `raw_py/config.example.yaml` → `raw_py/config.yaml`、`cloudrun/flask_secret.example.txt` → `cloudrun/flask_secret.txt`，并填入真实值；这两个真实文件均不入库。
+- 启动命令：`gunicorn --bind 0.0.0.0:${PORT} --workers 1 --threads 4 --timeout 120 backend.app:app`。
+- `.dockerignore` 排除前端源码、接口文档、测试与历史归档，只保留运行所需内容。
+
+会话为客户端签名 Cookie，多实例下只要 `FLASK_SECRET_KEY` 一致即可工作，无需共享会话存储。
+
+### 9.3 环境变量
+
+| 变量 | 用途 |
+| --- | --- |
+| `PORT` | 容器监听端口，默认 5000 |
+| `FLASK_DEBUG` | `1` 开启调试，生产为 `0` |
+| `FLASK_SECRET_KEY` | 会话签名密钥，优先于 `cloudrun/flask_secret.txt` |
+| `SESSION_COOKIE_SECURE` | `1` 时 Cookie 带 `Secure`，HTTPS 部署必须开启 |
+| `FRONTEND_URL` | OAuth 回调后跳回的前端地址，生产设为云端域名 |
+| `ZHIHU_REDIRECT_URI` | OAuth 回调地址，必须与知乎开放平台登记值完全一致 |
+| `ZHIHU_ACCESS_SECRET` | 知乎开放平台 Access Secret |
+| `ZHIHU_COOKIE` | 站内话题只读抓取 Cookie |
+| `ZHIHU_APP_ID` | 黑客松 OAuth App ID |
+| `ZHIHU_APP_KEY` | 黑客松 OAuth App Key |
+
+当前镜像仍把 `raw_py/config.yaml` 打包进去（文件已 gitignore）；更安全的方式是移除该文件，改由云托管 `EnvParams` 注入上述密钥。
+
+### 9.4 部署后冒烟
+
+本地真实 HTTP 冒烟（端口 5099）已通过：
+
+```text
+GET /                          -> 200 text/html
+GET /api/health                -> 200 {"service":"kanshan-kongshan","status":"ok"}
+GET /pressure_png/g1-1.png     -> 200 image/png
+GET /api/home                  -> 401 {"error":"请先登录知乎账号"}
+GET /api/auth/login            -> 200 {"authorize_url":"https://openapi.zhihu.com/authorize?..."}
+GET /assets/*.js / *.css       -> 200
 ```
 
-`ZhihuOpenClient(secret, transport=...)` 支持注入传输层，测试就是这么打桩的。
+云端验证：`/api/health` 200、`/` 200、`/assets/*` 与 `/pressure_png/*` 200、未登录接口 401、`/api/auth/login` 返回的 `redirect_uri` 已为云端回调地址。
 
-## 9. 测试
+---
+
+## 10. 测试与验收
+
+### 10.1 单元测试
 
 ```bash
-python -m unittest discover -s tests -v
+python -m unittest discover -s backend/tests -v
 ```
 
-244 个用例，覆盖：Bearer 与时间戳头、`X-OAuth-Token` 只随用户接口发送、`repr` 与终端输出脱敏、六种错误码映射与重试策略、热榜条数钳制、内容类型/排序参数校验、`NextOffset` 翻页与三种异常分页终止、问题合并去重与统计、CSV 列序与 BOM、CLI 退出码与配置优先级、YAML 语法错误与缺依赖提示、推荐接口单次调用与不重试、话题卡片噪声剥离与合并状态、直答 POST 请求体与错误结构、周报时间窗边界与频次校验。
+当前 **28 个测试全部通过**：
+
+| 文件 | 数量 | 覆盖 |
+| --- | --- | --- |
+| `test_scoring.py` | 10 | 满分 / 零分 / 跳题归一 / 全跳过 / 图文等权 / 10 题等权 / 维度分 / 非法答案 / 默认 10 题 / g2–g4 题干 |
+| `test_analysis.py` | 6 | 危机词、阈值、AI 输出危机、chat 失败降级、空内容降级 |
+| `test_recommend.py` | 12 | 话题推断、非阈值 0 chat、5×3 候选、阈值 1 次批量 chat、批量 prompt、批量解析失败、推荐失败、专项关键词、调用上限、5×3 计数 |
+
+真实输出：`Ran 28 tests in 0.003s ... OK`。
+
+### 10.2 规格验收
+
+`draft/speikit_pipeline_web/checklist.md` 记录了 16 条基线验收，以及 v2–v6 的增量验收项，均附真实输出。当前 dist 产物中 `KAN SHAN × KONG SHAN`、`今日一句` 均已生效；`KAN SHAN STUDIO`、`已选择` 均已清除。
+
+---
+
+## 11. 安全与隐私
+
+- `FLASK_SECRET_KEY` 优先读环境变量，其次读 `cloudrun/flask_secret.txt`，最后才用开发默认值。
+- `ZHIHU_ACCESS_SECRET`、`ZHIHU_APP_KEY`、`ZHIHU_COOKIE` 只存在于服务端；前端源码、构建产物、接口响应、日志与演示材料中不得出现明文。
+- `raw_py/config.yaml`、`cloudrun/flask_secret.txt`、`.env` 已加入 `.gitignore`。
+- OAuth Token 不进入浏览器；浏览器只持有应用自己的 `HttpOnly` / `Secure` Cookie。
+- `backend/services/auth.py` 使用随机 `state` 并写入会话；知乎不回显 state 时使用 10 分钟 pending 时间窗做 CSRF 防护。
+- 应用使用 `ProxyFix` 处理 `X-Forwarded-*`，保证云端 HTTPS 回调地址正确。
+- 不读取浏览/阅读历史；不落盘答案明细；会话中只保存最近一次结果摘要。
+
+---
+
+## 12. 文档索引
+
+### 12.1 根目录文档
+
+| 文件 | 用途 |
+| --- | --- |
+| `encourage.md` | 结果页鼓励语原文，40 行 |
+| `README.md` | 本文档 |
+
+以下文档仅用于本地开发与提报，已加入 `.gitignore`，不随仓库提交：`项目需求.md`、`需求更新.md`、`低敏感度问题.md`、`产品说明计划书.md`、`draft/`、`image*.png`。
+
+### 12.2 `draft/spekit_pipeline_web/`（本地过程文档，不入库）
+
+| 类别 | 文件 |
+| --- | --- |
+| 宪章与需求 | `constitution.md`、`requirements.md`、`requirements-increment.md`、`user-story-map.md` |
+| 设计与交互 | `design.md`、`design-increment.md`、`interaction-spec.md` |
+| 任务与流程 | `tasks.md`、`tasks-increment.md`、`workflow.md` |
+| 调研与核对 | `spike-report.md`、`impact-analysis.md`、`doc-code-reconcile.md`、`consistency-check.md`、`clarification-log.md` |
+| 非功能与验收 | `nfr.md`、`deployment.md`、`checklist.md` |
+
+该目录是规格与历史归档，不是运行时代码。`draft/stress_model/` 是基于浏览话题的曝光模型，**未接入 Web 应用**，问卷计分由 `backend/services/scoring.py` 独立实现。
+
+### 12.3 `api_md/`
+
+| 文件 | 能力 |
+| --- | --- |
+| `OAuth.md.txt` | 知乎 OAuth 授权与 Token 交换 |
+| `hot_search.md` | 热榜 |
+| `user_content.md` / `user_content_detail.md` | 创作内容与全文 |
+| `question_recommand.md` | 问题推荐 |
+| `question_answer.md` | 问题回答 |
+| `chat_api.md` | 直答 Chat |
+| `zhihu_search.md` / `global_search.md` | 站内 / 全网搜索 |
+
+### 12.4 配置与部署文件
+
+`Dockerfile`、`.dockerignore`、`cloudbaserc.json`、`pyrightconfig.json`、`.gitignore`。
+
+---
+
+## 13. 历史说明与当前口径
+
+历史文档中部分数值已被代码更新，阅读 `draft/` 时请以本表为准：
+
+| 历史表述 | 当前口径 |
+| --- | --- |
+| 1 个问题 + 2 条回答 | 当前为 5 个问题 × 每个问题 3 条候选回答 |
+| 2 个问题 × 2 条回答（v3–v6） | v7 已扩容为 5×3，正常路径 7 次；安全上限当前 15 |
+| 23 / 24 / 25 个单元测试 | 28 个单元测试 |
+| 1 推荐 + 1 回答 = 2 次调用 | 1 推荐 + 5 回答 + 1 话题兜底 = 7 次，约 14 次/日 |
+| `raw_py` 244 个单测 | raw_py 当前测试文件已移除，后端测试为 28 个 |
+| 旧题干“剩余事件”“目前的环境是？” | “剩余时间”“目前的心境是？” |
+| 按钮「提交测试」 | UI 文案为「个性化推荐」 |
+| 「跳过」按钮 | 前端已取消，不选择即未答、不进分母 |
+| `KAN SHAN STUDIO` / 「已选择 N / M 项」 | 当前为 `KAN SHAN × KONG SHAN`，无进度提示 |
+| `backend/config.py` / `backend/routes.py` | 实际为 `backend/settings.py` 与 `backend/routes/*` |
+| `spekit_pipeline_web/` 在根目录 | 实际位于 `draft/speikit_pipeline_web/` |
+| `stress_model/` 参与计分 | 不接入；问卷计分是独立纯函数 |
+| raw_py CLI 工具链 | 已清理；仅保留 Web 链路依赖模块 |
+
+`raw_py/user_content_topics.py` 内部仍保留 `argparse` 入口，但后端不调用它；不要把它当作独立部署服务。
+
+---
+
+## 14. 黑客松提交
+
+作品载体为上方 CloudRun 公网链接，不需要额外部署到 AI Works 即可作为网页 Demo 提交。
+
+提交材料：
+
+1. **可运行体验链接**：CloudRun 公网地址。
+2. **产品说明计划书**：见本地 `产品说明计划书.md`（已加入 `.gitignore`，不随仓库提交），覆盖创作思路、目标用户、核心体验、技术架构、知乎开放能力的使用、社区契合度与用户价值。
+3. **测试账号**：提供专用知乎测试账号，说明 OAuth 登录流程；不要使用个人或生产管理账号。
+4. **选交加分**：GitHub / Gitee 仓库链接、演示视频链接；不得包含明文密钥。
+
+提交前核对：
+
+- 回调地址与知乎开放平台登记值完全一致。
+- 登录、回调、退出、会话失效、Token 失效均已实测。
+- App Key、Access Secret、Cookie、OAuth Token 未出现在源码、前端响应、日志、截图或视频中。
+- 接口失败、额度耗尽、空数据有真实降级提示。
+- 所有材料在 **2026-12-07 10:00** 前完成最终提报。
+
+官方入口：
+
+- S3 开发者手册：<https://pcnsiq9mmnww.feishu.cn/wiki/W1DVwHiJSigXq1k6ys7cHTuOnBe>
+- 报名 / 活动页：<https://www.zhihu.com/hackathon/register?activity_code=zhihu_hackathon_2026_p3>
+- 知乎开放平台：<https://developer.zhihu.com/>

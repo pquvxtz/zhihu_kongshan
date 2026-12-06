@@ -1,0 +1,6 @@
+{
+  "envId": "YOUR_TCB_ENV_ID",
+  "cloudrun": {
+    "name": "YOUR_CLOUDRUN_SERVICE_NAME"
+  }
+}
